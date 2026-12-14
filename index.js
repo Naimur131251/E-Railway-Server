@@ -3,15 +3,17 @@
  * Single-file Express server (plain JavaScript).
  *
  * Modes:
- *  - MONGODB_URI set   -> MongoDB (native driver), seeded if empty.
- *  - MONGODB_URI empty -> in-memory demo store, seeded on every start.
- * Route logic is shared through a small data-layer abstraction (store).
+ *  - MONGODB_URI set   -> MongoDB (native driver), stations/trains seeded if empty.
+ *  - MONGODB_URI empty -> in-memory demo store (public data only; auth needs MongoDB).
+ * Auth: Better Auth lives in the Next.js client (passenger = mobile + PIN,
+ * operator/admin = email + password). This server only VERIFIES the Better
+ * Auth session cookie against the shared `session`/`user` collections.
  */
 import "dotenv/config";
 import express from "express";
 import cors from "cors";
 import crypto from "node:crypto";
-import { MongoClient } from "mongodb";
+import { MongoClient, ObjectId } from "mongodb";
 
 const PORT = Number(process.env.PORT) || 5000;
 const CLIENT_URL = (process.env.CLIENT_URL || "http://localhost:3000").replace(
@@ -21,20 +23,10 @@ const CLIENT_URL = (process.env.CLIENT_URL || "http://localhost:3000").replace(
 const SERVER_PUBLIC_URL = (
   process.env.SERVER_PUBLIC_URL || `http://localhost:${PORT}`
 ).replace(/\/$/, "");
-const SESSION_SECRET =
-  process.env.SESSION_SECRET || "erail-dev-secret-change-me";
-if (!process.env.SESSION_SECRET) {
-  console.warn(
-    "[E-Railway] WARNING: SESSION_SECRET is not set — using a dev fallback secret. Set SESSION_SECRET in .env before going live.",
-  );
-}
-const COOKIE_NAME = "erailway_session";
-const SESSION_MAX_AGE_SEC = 7 * 24 * 60 * 60; // 7 days
 const SERVICE_CHARGE_PER_SEAT = 20; // BDT
 const HOLD_MINUTES = 10;
 const MAX_SEATS_PER_BOOKING = 4;
 const BD_PHONE_RE = /^01[3-9]\d{8}$/;
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const WEEKDAYS = [
   "Sunday",
@@ -83,57 +75,6 @@ function durationMins(dep, arr) {
 }
 const roundTo5 = (n) => Math.round(n / 5) * 5;
 
-function hashPassword(password) {
-  const salt = crypto.randomBytes(16).toString("hex");
-  const hash = crypto.scryptSync(password, salt, 64).toString("hex");
-  return `scrypt:${salt}:${hash}`;
-}
-function verifyPassword(password, stored) {
-  const parts = String(stored || "").split(":");
-  if (parts.length !== 3 || parts[0] !== "scrypt") return false;
-  const expected = Buffer.from(parts[2], "hex");
-  const actual = crypto.scryptSync(password, parts[1], 64);
-  return (
-    expected.length === actual.length &&
-    crypto.timingSafeEqual(expected, actual)
-  );
-}
-
-// HMAC-signed JWT (HS256) built with Node crypto — no extra dependency.
-const b64url = (buf) => Buffer.from(buf).toString("base64url");
-function signToken(payload) {
-  const header = b64url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
-  const body = b64url(
-    JSON.stringify({
-      ...payload,
-      exp: Math.floor(Date.now() / 1000) + SESSION_MAX_AGE_SEC,
-    }),
-  );
-  const sig = crypto
-    .createHmac("sha256", SESSION_SECRET)
-    .update(`${header}.${body}`)
-    .digest("base64url");
-  return `${header}.${body}.${sig}`;
-}
-function verifyToken(token) {
-  try {
-    const [header, body, sig] = String(token || "").split(".");
-    if (!header || !body || !sig) return null;
-    const expected = crypto
-      .createHmac("sha256", SESSION_SECRET)
-      .update(`${header}.${body}`)
-      .digest("base64url");
-    const a = Buffer.from(sig);
-    const b = Buffer.from(expected);
-    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
-    const payload = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
-    if (!payload.exp || payload.exp < Math.floor(Date.now() / 1000))
-      return null;
-    return payload;
-  } catch {
-    return null;
-  }
-}
 function parseCookies(req) {
   const out = {};
   for (const part of String(req.headers.cookie || "").split(";")) {
@@ -145,24 +86,18 @@ function parseCookies(req) {
   }
   return out;
 }
-function setSessionCookie(res, user) {
-  const token = signToken({ sub: user.id, role: user.role });
-  res.setHeader(
-    "Set-Cookie",
-    `${COOKIE_NAME}=${token}; HttpOnly; Path=/; Max-Age=${SESSION_MAX_AGE_SEC}; SameSite=Lax`,
-  );
-}
-function clearSessionCookie(res) {
-  res.setHeader(
-    "Set-Cookie",
-    `${COOKIE_NAME}=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax`,
-  );
-}
 
 function publicUser(u) {
-  return u
-    ? { id: u.id, name: u.name, phone: u.phone, email: u.email, role: u.role }
-    : null;
+  if (!u) return null;
+  const email = u.email || "";
+  return {
+    id: String(u.id ?? u._id),
+    name: u.name,
+    phone: u.phoneNumber || u.phone || "",
+    // Passenger synthetic emails are internal — never shown.
+    email: email.endsWith("@passenger.erailway.local") ? "" : email,
+    role: u.role || "passenger",
+  };
 }
 function publicBooking(b) {
   if (!b) return null;
@@ -462,29 +397,6 @@ function seedTrains() {
     ),
   ];
 }
-function seedUsers() {
-  const base = [
-    ["Admin", "01710000001", "admin@erailway.bd", "Admin123", "admin"],
-    [
-      "Operator",
-      "01710000002",
-      "operator@erailway.bd",
-      "Operator123",
-      "operator",
-    ],
-    ["Demo User", "01710000003", "demo@erailway.bd", "Demo1234", "passenger"],
-  ];
-  return base.map(([name, phone, email, password, role]) => ({
-    id: uid(),
-    name,
-    phone,
-    email,
-    passwordHash: hashPassword(password),
-    role,
-    createdAt: nowIso(),
-  }));
-}
-
 // Seat labels: 4 per row (A B C D) -> 1A, 1B, ... e.g. 60 seats = 1A..15D
 function seatLabels(seatCount) {
   const labels = [];
@@ -518,7 +430,7 @@ class MemoryStore {
     this.mode = "demo";
     this.stations = seedStations();
     this.trains = seedTrains();
-    this.users = seedUsers();
+    this.users = []; // auth lives in Better Auth + MongoDB
     this.bookings = [];
     this.payments = [];
   }
@@ -552,31 +464,20 @@ class MemoryStore {
     return this.trains.length;
   }
 
-  async findUserByEmail(email) {
-    return (
-      this.users.find((u) => u.email === String(email).toLowerCase()) || null
-    );
+  async findUserById() {
+    return null;
   }
-  async findUserById(id) {
-    return this.users.find((u) => u.id === id) || null;
-  }
-  async createUser(user) {
-    this.users.push(user);
-    return user;
+  async findSessionUser() {
+    return null;
   }
   async listUsers() {
-    return [...this.users].sort((a, b) =>
-      a.createdAt.localeCompare(b.createdAt),
-    );
+    return [];
   }
-  async updateUserRole(id, role) {
-    const u = this.users.find((x) => x.id === id);
-    if (!u) return null;
-    u.role = role;
-    return u;
+  async updateUserRole() {
+    return null;
   }
   async countUsers() {
-    return this.users.length;
+    return 0;
   }
 
   async getBooking(id) {
@@ -695,7 +596,8 @@ class MongoStore {
     this.client = new MongoClient(this.uri);
     await this.client.connect();
     const db = this.client.db(); // database name comes from the URI
-    this.usersCol = db.collection("users");
+    this.usersCol = db.collection("user"); // Better Auth user collection
+    this.sessionsCol = db.collection("session");
     this.stationsCol = db.collection("stations");
     this.trainsCol = db.collection("trains");
     this.bookingsCol = db.collection("bookings");
@@ -722,6 +624,20 @@ class MongoStore {
       { unique: true, sparse: true },
     );
     await ensureIndex(
+      this.usersCol,
+      { phoneNumber: 1 },
+      {
+        unique: true,
+        // sparse still indexes explicit nulls (staff) — partial does not.
+        partialFilterExpression: { phoneNumber: { $type: "string" } },
+      },
+    );
+    await ensureIndex(
+      this.sessionsCol,
+      { token: 1 },
+      { unique: true, sparse: true },
+    );
+    await ensureIndex(
       this.bookingsCol,
       { pnr: 1 },
       { unique: true, sparse: true },
@@ -734,7 +650,6 @@ class MongoStore {
     };
     await seedIfEmpty(this.stationsCol, seedStations());
     await seedIfEmpty(this.trainsCol, seedTrains());
-    await seedIfEmpty(this.usersCol, seedUsers());
   }
 
   clean(doc) {
@@ -772,30 +687,49 @@ class MongoStore {
     return this.trainsCol.countDocuments();
   }
 
-  async findUserByEmail(email) {
-    return this.clean(
-      await this.usersCol.findOne({ email: String(email).toLowerCase() }),
-    );
+  userQuery(id) {
+    const sid = String(id);
+    const ors = [{ id: sid }];
+    if (/^[0-9a-fA-F]{24}$/.test(sid)) ors.push({ _id: new ObjectId(sid) });
+    ors.push({ _id: sid });
+    return { $or: ors };
+  }
+  normalizeUser(doc) {
+    if (!doc) return null;
+    return {
+      ...doc,
+      id: String(doc.id ?? doc._id),
+      createdAt:
+        doc.createdAt instanceof Date
+          ? doc.createdAt.toISOString()
+          : doc.createdAt,
+    };
   }
   async findUserById(id) {
-    return this.clean(await this.usersCol.findOne({ _id: id }));
+    return this.normalizeUser(await this.usersCol.findOne(this.userQuery(id)));
   }
-  async createUser(user) {
-    await this.usersCol.insertOne({ _id: user.id, ...user });
-    return user;
+  // Verify a Better Auth session token -> fresh user doc (role included).
+  async findSessionUser(token) {
+    if (!token) return null;
+    const session = await this.sessionsCol.findOne({ token });
+    if (!session) return null;
+    const expiresAt = session.expiresAt
+      ? new Date(session.expiresAt).getTime()
+      : 0;
+    if (!expiresAt || expiresAt <= Date.now()) return null;
+    return this.findUserById(session.userId);
   }
   async listUsers() {
-    return this.cleanAll(
-      await this.usersCol.find({}).sort({ createdAt: 1 }).toArray(),
-    );
+    const docs = await this.usersCol.find({}).sort({ createdAt: 1 }).toArray();
+    return docs.map((d) => this.normalizeUser(d));
   }
   async updateUserRole(id, role) {
     const r = await this.usersCol.findOneAndUpdate(
-      { _id: id },
-      { $set: { role } },
+      this.userQuery(id),
+      { $set: { role, updatedAt: new Date() } },
       { returnDocument: "after" },
     );
-    return this.clean(r);
+    return this.normalizeUser(r);
   }
   async countUsers() {
     return this.usersCol.countDocuments();
@@ -968,15 +902,22 @@ function fail(res, status, message) {
   return res.status(status).json({ error: message });
 }
 
-// Attach req.user (fresh from store) when a valid session cookie is present.
+// Attach req.user when a valid Better Auth session cookie is present.
+// Cookie value is "<sessionToken>.<signature>"; the session token is
+// looked up in the shared `session` collection (expiry checked there).
 app.use(
   ah(async (req, res, next) => {
     req.user = null;
-    const token = parseCookies(req)[COOKIE_NAME];
-    if (token) {
-      const payload = verifyToken(token);
-      if (payload && payload.sub)
-        req.user = await store.findUserById(payload.sub);
+    const cookies = parseCookies(req);
+    const raw =
+      cookies["better-auth.session_token"] ||
+      cookies["__Secure-better-auth.session_token"] ||
+      "";
+    if (raw) {
+      const token = raw.includes(".")
+        ? raw.slice(0, raw.lastIndexOf("."))
+        : raw;
+      req.user = await store.findSessionUser(token);
     }
     next();
   }),
@@ -1041,66 +982,9 @@ app.get("/api/health", (req, res) => {
 });
 
 // ---------------------------------------------------------------- auth
-app.post(
-  "/api/auth/register",
-  ah(async (req, res) => {
-    const { name, phone, email, password } = req.body || {};
-    if (!name || !String(name).trim()) return fail(res, 400, "আপনার নাম দিন।");
-    if (!BD_PHONE_RE.test(String(phone || ""))) {
-      return fail(
-        res,
-        400,
-        "সঠিক ১১ ডিজিটের মোবাইল নম্বর দিন (01 দিয়ে শুরু)।",
-      );
-    }
-    if (!EMAIL_RE.test(String(email || "")))
-      return fail(res, 400, "সঠিক ইমেইল ঠিকানা দিন।");
-    if (!password || String(password).length < 6) {
-      return fail(res, 400, "পাসওয়ার্ড কমপক্ষে ৬ অক্ষরের হতে হবে।");
-    }
-    const normalizedEmail = String(email).trim().toLowerCase();
-    if (await store.findUserByEmail(normalizedEmail)) {
-      return fail(
-        res,
-        409,
-        "এই ইমেইল দিয়ে আগেই অ্যাকাউন্ট খোলা হয়েছে। লগইন করুন।",
-      );
-    }
-    const user = {
-      id: uid(),
-      name: String(name).trim(),
-      phone: String(phone),
-      email: normalizedEmail,
-      passwordHash: hashPassword(String(password)),
-      role: "passenger",
-      createdAt: nowIso(),
-    };
-    await store.createUser(user);
-    setSessionCookie(res, user);
-    return res.status(201).json({ user: publicUser(user) });
-  }),
-);
-
-app.post(
-  "/api/auth/login",
-  ah(async (req, res) => {
-    const { email, password } = req.body || {};
-    const user = email
-      ? await store.findUserByEmail(String(email).trim())
-      : null;
-    if (!user || !verifyPassword(String(password || ""), user.passwordHash)) {
-      return fail(res, 401, "ইমেইল বা পাসওয়ার্ড ভুল হয়েছে।");
-    }
-    setSessionCookie(res, user);
-    return res.json({ user: publicUser(user) });
-  }),
-);
-
-app.post("/api/auth/logout", (req, res) => {
-  clearSessionCookie(res);
-  res.json({ ok: true });
-});
-
+// Login/register/logout are handled by Better Auth in the Next.js
+// client (/api/auth/*, /api/pin-login). This endpoint only reports
+// who the Better Auth session cookie belongs to.
 app.get("/api/auth/me", (req, res) => {
   res.json({ user: publicUser(req.user) });
 });
@@ -1820,6 +1704,17 @@ app.patch(
     const { role } = req.body || {};
     if (!ROLES.includes(role))
       return fail(res, 400, "সঠিক role দিন (passenger/operator/admin)।");
+    if (String(req.user.id) === String(req.params.id))
+      return fail(res, 400, "নিজের ভূমিকা নিজে বদলানো যায় না।");
+    const target = await store.findUserById(req.params.id);
+    if (!target) return fail(res, 404, "ব্যবহারকারী পাওয়া যায়নি।");
+    if (target.role === "admin" && role !== "admin") {
+      const admins = (await store.listUsers()).filter(
+        (u) => u.role === "admin",
+      );
+      if (admins.length <= 1)
+        return fail(res, 400, "শেষ অ্যাডমিনের ভূমিকা বদলানো যাবে না।");
+    }
     const user = await store.updateUserRole(req.params.id, role);
     if (!user) return fail(res, 404, "ব্যবহারকারী পাওয়া যায়নি।");
     return res.json({ user: publicUser(user) });
