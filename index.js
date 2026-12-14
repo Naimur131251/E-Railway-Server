@@ -595,7 +595,14 @@ class MongoStore {
   async init() {
     this.client = new MongoClient(this.uri);
     await this.client.connect();
-    const db = this.client.db(); // database name comes from the URI
+    // Database name comes from the URI path; if the URI has no name,
+    // fall back to e_railway_db — the same fallback the Next.js client
+    // uses, so both always read the same database.
+    let dbName = "e_railway_db";
+    try {
+      dbName = new URL(this.uri).pathname.replace(/^\//, "") || dbName;
+    } catch {}
+    const db = this.client.db(dbName);
     this.usersCol = db.collection("user"); // Better Auth user collection
     this.sessionsCol = db.collection("session");
     this.stationsCol = db.collection("stations");
